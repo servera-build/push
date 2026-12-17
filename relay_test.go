@@ -1,0 +1,273 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeSender struct {
+	mu   sync.Mutex
+	sent []message
+	err  error
+}
+
+func (f *fakeSender) send(_ context.Context, m message) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	f.sent = append(f.sent, m)
+	return nil
+}
+
+func newTestRelay(t *testing.T) (*httptest.Server, *fakeSender, *store) {
+	t.Helper()
+	st, err := openStore(filepath.Join(t.TempDir(), "push.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.db.Close() })
+	f := &fakeSender{}
+	srv := httptest.NewServer(newRelay(st, f, slog.New(slog.NewTextHandler(io.Discard, nil))).routes())
+	t.Cleanup(srv.Close)
+	return srv, f, st
+}
+
+func call(t *testing.T, method, url, grant string, body any) (int, map[string]string) {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req, _ := http.NewRequest(method, url, &buf)
+	if grant != "" {
+		req.Header.Set("Authorization", "Bearer "+grant)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out := map[string]string{}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+var token = strings.Repeat("ab", 32)
+
+const install = "01a28165-49cb-712d-b59c-f3904cbef087"
+
+func TestGrantAndPush(t *testing.T) {
+	srv, f, st := newTestRelay(t)
+	code, out := call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "sandbox"})
+	if code != http.StatusCreated || len(out["grant"]) != 43 {
+		t.Fatalf("create grant: %d %v", code, out)
+	}
+	g := out["grant"]
+
+	// The database holds the grant's hash, never the grant.
+	var n int
+	if err := st.db.QueryRow(`SELECT count(*) FROM grants WHERE hash=?`, []byte(g)).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the grant is stored as itself: %d %v", n, err)
+	}
+
+	ct := base64.StdEncoding.EncodeToString([]byte("sealed"))
+	code, out = call(t, "POST", srv.URL+"/v1/push", g, pushInput{Ciphertext: ct, Installation: install, Thread: "project-1", CollapseID: "dep-1", Urgent: true})
+	if code != http.StatusAccepted {
+		t.Fatalf("push: %d %v", code, out)
+	}
+	if len(f.sent) != 1 {
+		t.Fatalf("sent %d", len(f.sent))
+	}
+	m := f.sent[0]
+	if m.Token != token || m.Env != "sandbox" || m.CollapseID != "dep-1" || !m.Urgent {
+		t.Fatalf("message %+v", m)
+	}
+	var p struct {
+		APS struct {
+			Alert struct{ Title, Body string }
+			Mutable int    `json:"mutable-content"`
+			Thread  string `json:"thread-id"`
+		} `json:"aps"`
+		E, I string
+	}
+	if err := json.Unmarshal(m.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.APS.Alert.Body != placeholderMsg || p.APS.Mutable != 1 || p.APS.Thread != "project-1" || p.E != ct || p.I != install {
+		t.Fatalf("payload %s", m.Payload)
+	}
+
+	// A new token from Apple, then the app unpairs: the grant stops working.
+	if code, _ = call(t, "PUT", srv.URL+"/v1/grants", g, grantInput{APNsToken: strings.Repeat("cd", 32), Environment: "production"}); code != http.StatusNoContent {
+		t.Fatalf("update: %d", code)
+	}
+	if gr, _ := st.get(context.Background(), g); gr.Token != strings.Repeat("cd", 32) || gr.Env != "production" {
+		t.Fatalf("update kept %+v", gr)
+	}
+	if code, _ = call(t, "DELETE", srv.URL+"/v1/grants", g, nil); code != http.StatusNoContent {
+		t.Fatalf("delete: %d", code)
+	}
+	if code, _ = call(t, "POST", srv.URL+"/v1/push", g, pushInput{Ciphertext: ct, Installation: install}); code != http.StatusGone {
+		t.Fatalf("push after delete: %d", code)
+	}
+}
+
+func TestRefusals(t *testing.T) {
+	srv, f, _ := newTestRelay(t)
+	for _, in := range []grantInput{{APNsToken: "zz", Environment: "sandbox"}, {APNsToken: token, Environment: "staging"}} {
+		if code, _ := call(t, "POST", srv.URL+"/v1/grants", "", in); code != http.StatusBadRequest {
+			t.Fatalf("bad grant %+v: %d", in, code)
+		}
+	}
+	if code, _ := call(t, "POST", srv.URL+"/v1/push", "", pushInput{}); code != http.StatusUnauthorized {
+		t.Fatalf("no grant: %d", code)
+	}
+	_, out := call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "sandbox"})
+	g := out["grant"]
+	ct := base64.StdEncoding.EncodeToString([]byte("x"))
+	for _, in := range []pushInput{
+		{Ciphertext: "not base64!", Installation: install},
+		{Ciphertext: ct, Installation: "x"},
+		{Ciphertext: ct, Installation: install, CollapseID: "has spaces"},
+		{Ciphertext: base64.StdEncoding.EncodeToString(make([]byte, 4000)), Installation: install},
+	} {
+		if code, _ := call(t, "POST", srv.URL+"/v1/push", g, in); code != http.StatusBadRequest && code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("bad push %+v: %d", in.CollapseID, code)
+		}
+	}
+	if len(f.sent) != 0 {
+		t.Fatalf("a refused push was sent")
+	}
+}
+
+func TestBurstLimit(t *testing.T) {
+	srv, _, _ := newTestRelay(t)
+	_, out := call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "sandbox"})
+	in := pushInput{Ciphertext: base64.StdEncoding.EncodeToString([]byte("x")), Installation: install}
+	for i := 0; i < burst; i++ {
+		if code, _ := call(t, "POST", srv.URL+"/v1/push", out["grant"], in); code != http.StatusAccepted {
+			t.Fatalf("push %d: %d", i, code)
+		}
+	}
+	if code, _ := call(t, "POST", srv.URL+"/v1/push", out["grant"], in); code != http.StatusTooManyRequests {
+		t.Fatalf("over the burst: %d", code)
+	}
+}
+
+func TestDailyLimit(t *testing.T) {
+	_, _, st := newTestRelay(t)
+	ctx := context.Background()
+	if err := st.create(ctx, "g", grant{Token: token, Env: "sandbox"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if ok, err := st.count(ctx, "g", 3); !ok || err != nil {
+			t.Fatalf("count %d: %v %v", i, ok, err)
+		}
+	}
+	if ok, _ := st.count(ctx, "g", 3); ok {
+		t.Fatal("the fourth push of a day of three went through")
+	}
+}
+
+func TestGoneForgetsGrant(t *testing.T) {
+	srv, f, st := newTestRelay(t)
+	_, out := call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "sandbox"})
+	f.err = errGone
+	code, _ := call(t, "POST", srv.URL+"/v1/push", out["grant"], pushInput{Ciphertext: base64.StdEncoding.EncodeToString([]byte("x")), Installation: install})
+	if code != http.StatusGone {
+		t.Fatalf("gone: %d", code)
+	}
+	if _, err := st.get(context.Background(), out["grant"]); err != errNoGrant {
+		t.Fatalf("the grant of a gone token stayed: %v", err)
+	}
+}
+
+func TestSweep(t *testing.T) {
+	_, _, st := newTestRelay(t)
+	ctx := context.Background()
+	_ = st.create(ctx, "old", grant{Token: token, Env: "sandbox"})
+	_ = st.create(ctx, "new", grant{Token: token, Env: "sandbox"})
+	_, _ = st.db.Exec(`UPDATE grants SET used_at=? WHERE hash=?`, time.Now().Add(-100*24*time.Hour).Unix(), hashGrant("old"))
+	if n, err := st.sweep(ctx, 90*24*time.Hour); n != 1 || err != nil {
+		t.Fatalf("sweep: %d %v", n, err)
+	}
+	if _, err := st.get(ctx, "new"); err != nil {
+		t.Fatal("the sweep removed a grant in use")
+	}
+}
+
+// TestAPNsRequest checks what goes to Apple: the path, the headers, and a JWT Apple's key verifies.
+func TestAPNsRequest(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	path := filepath.Join(t.TempDir(), "AuthKey.p8")
+	_ = os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	loaded, err := loadAPNsKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got *http.Request
+	var body []byte
+	apple := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, body = r, must(io.ReadAll(r.Body))
+		if strings.HasSuffix(r.URL.Path, "/gone") {
+			w.WriteHeader(http.StatusGone)
+			w.Write([]byte(`{"reason":"Unregistered"}`))
+		}
+	}))
+	apple.EnableHTTP2 = true
+	apple.StartTLS()
+	defer apple.Close()
+
+	c := newAPNs(loaded, "KEY123", "TEAM45", "build.servera.app")
+	c.hosts["sandbox"] = apple.URL
+	c.http = apple.Client()
+	if err := c.send(context.Background(), message{Env: "sandbox", Token: token, Payload: []byte(`{"aps":{}}`), CollapseID: "c1", Urgent: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got.ProtoMajor != 2 || got.URL.Path != "/3/device/"+token || got.Header.Get("apns-topic") != "build.servera.app" ||
+		got.Header.Get("apns-priority") != "10" || got.Header.Get("apns-collapse-id") != "c1" || got.Header.Get("apns-push-type") != "alert" ||
+		string(body) != `{"aps":{}}` {
+		t.Fatalf("request %s %s %v %s", got.Proto, got.URL.Path, got.Header, body)
+	}
+	jwt := strings.TrimPrefix(got.Header.Get("authorization"), "bearer ")
+	parts := strings.Split(jwt, ".")
+	head, _ := base64.RawURLEncoding.DecodeString(parts[0])
+	claims, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if !ecdsa.Verify(&key.PublicKey, sum[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+		t.Fatal("the JWT's signature does not verify")
+	}
+	if !strings.Contains(string(head), `"kid":"KEY123"`) || !strings.Contains(string(claims), `"iss":"TEAM45"`) {
+		t.Fatalf("jwt %s %s", head, claims)
+	}
+	if err := c.send(context.Background(), message{Env: "sandbox", Token: "gone", Payload: []byte(`{}`)}); err != errGone {
+		t.Fatalf("410 gave %v", err)
+	}
+}
+
+func must[T any](v T, _ error) T { return v }

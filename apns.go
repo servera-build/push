@@ -1,0 +1,174 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// errGone means Apple no longer delivers to the token: the app was removed or the token replaced.
+var errGone = errors.New("the phone's token is no longer valid")
+
+type message struct {
+	Env        string
+	Token      string
+	Payload    []byte
+	CollapseID string
+	Urgent     bool
+}
+
+type sender interface {
+	send(ctx context.Context, m message) error
+}
+
+// apnsClient sends to Apple over HTTP/2 with a token-based (.p8) key.
+type apnsClient struct {
+	keyID, teamID, topic string
+	key                  *ecdsa.PrivateKey
+	hosts                map[string]string // env → base URL
+	http                 *http.Client
+
+	mu        sync.Mutex
+	jwt       string
+	jwtIssued time.Time
+}
+
+func loadAPNsKey(path string) (*ecdsa.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil, errors.New("the APNs key is not a PEM file (.p8)")
+	}
+	k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	ec, ok := k.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("the APNs key is not an EC key")
+	}
+	return ec, nil
+}
+
+func newAPNs(key *ecdsa.PrivateKey, keyID, teamID, topic string) *apnsClient {
+	return &apnsClient{
+		keyID: keyID, teamID: teamID, topic: topic, key: key,
+		hosts: map[string]string{
+			"production": "https://api.push.apple.com",
+			"sandbox":    "https://api.sandbox.push.apple.com",
+		},
+		// net/http speaks HTTP/2 to Apple on its own once TLS offers it.
+		http: &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+// token returns the provider JWT, made again every 40 minutes (Apple accepts 20 to 60).
+func (c *apnsClient) token() (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.jwt != "" && time.Since(c.jwtIssued) < 40*time.Minute {
+		return c.jwt, nil
+	}
+	enc := base64.RawURLEncoding
+	head, _ := json.Marshal(map[string]string{"alg": "ES256", "kid": c.keyID})
+	now := time.Now()
+	claims, _ := json.Marshal(map[string]any{"iss": c.teamID, "iat": now.Unix()})
+	unsigned := enc.EncodeToString(head) + "." + enc.EncodeToString(claims)
+	sum := sha256.Sum256([]byte(unsigned))
+	r, s, err := ecdsa.Sign(rand.Reader, c.key, sum[:])
+	if err != nil {
+		return "", err
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	c.jwt, c.jwtIssued = unsigned+"."+enc.EncodeToString(sig), now
+	return c.jwt, nil
+}
+
+func (c *apnsClient) send(ctx context.Context, m message) error {
+	base, ok := c.hosts[m.Env]
+	if !ok {
+		return fmt.Errorf("unknown environment %q", m.Env)
+	}
+	jwt, err := c.token()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/3/device/"+m.Token, bytes.NewReader(m.Payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("authorization", "bearer "+jwt)
+	req.Header.Set("apns-topic", c.topic)
+	req.Header.Set("apns-push-type", "alert")
+	req.Header.Set("apns-expiration", strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10))
+	priority := "5"
+	if m.Urgent {
+		priority = "10"
+	}
+	req.Header.Set("apns-priority", priority)
+	if m.CollapseID != "" {
+		req.Header.Set("apns-collapse-id", m.CollapseID)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = json.Unmarshal(raw, &body)
+	switch {
+	case resp.StatusCode == http.StatusGone, body.Reason == "BadDeviceToken", body.Reason == "Unregistered",
+		body.Reason == "DeviceTokenNotForTopic":
+		return errGone
+	case body.Reason == "ExpiredProviderToken":
+		c.mu.Lock()
+		c.jwt = ""
+		c.mu.Unlock()
+	}
+	return fmt.Errorf("apple refused the notification: %d %s", resp.StatusCode, body.Reason)
+}
+
+// outbox writes each notification to a folder instead of sending it, for development: a test
+// delivers the file to a simulator with `xcrun simctl push`.
+type outbox struct {
+	dir string
+	mu  sync.Mutex
+	n   int
+}
+
+func (o *outbox) send(_ context.Context, m message) error {
+	if m.Token == "gone" {
+		return errGone
+	}
+	o.mu.Lock()
+	o.n++
+	name := fmt.Sprintf("%s-%04d.apns", time.Now().UTC().Format("20060102T150405"), o.n)
+	o.mu.Unlock()
+	return os.WriteFile(filepath.Join(o.dir, name), m.Payload, 0o600)
+}

@@ -1,0 +1,82 @@
+# Servera push relay
+
+The relay that carries notifications from Servera installations to the Servera iPhone app.
+It holds the app's APNs key, so installations never need one, and it never sees what a
+notification says: each one is sealed on the installation to a key only the phone holds.
+
+The design is [ADR 0077](https://github.com/servera-build/servera/blob/main/docs/adr/0077-phone-notifications.md)
+in the main repository; [ADR 0075](https://github.com/servera-build/servera/blob/main/docs/adr/0075-iphone-app-and-push-relay.md)
+says why a relay exists at all.
+
+## How it works
+
+1. The app asks Apple for a token, then `POST /v1/grants` with it. The relay answers with a
+   **grant**, a random secret, and keeps only its SHA-256.
+2. The app gives the grant, the relay's address and a public key it made to one installation.
+3. The installation seals each notification with HPKE to that key and `POST /v1/push`es the
+   ciphertext with the grant as its bearer token.
+4. The relay forwards it to Apple with a placeholder text; the app's notification service
+   extension opens it on the phone and shows the real one.
+
+| Request | Bearer | Body | Answer |
+|---|---|---|---|
+| `POST /v1/grants` | none | `{"apnsToken","environment"}` | `201 {"grant"}` |
+| `PUT /v1/grants` | grant | `{"apnsToken","environment"}` | `204` |
+| `DELETE /v1/grants` | grant | | `204` |
+| `POST /v1/push` | grant | `{"ciphertext","installation","thread","collapseId","urgent"}` | `202` |
+
+`410 Gone` means the grant is unknown or Apple no longer delivers to the phone: the installation
+forgets it. `environment` is `sandbox` for development builds and `production` for TestFlight and
+the App Store.
+
+## Limits
+
+- 20 notifications at once per grant, then one every 6 seconds; 2,000 a day.
+- 30 new grants an hour per address.
+- A grant unused for 90 days is removed.
+
+## Running it
+
+| Variable | |
+|---|---|
+| `PUSH_APNS_KEY` | Path of the app publisher's APNs key (`AuthKey_….p8`) |
+| `PUSH_APNS_KEY_ID`, `PUSH_APNS_TEAM_ID` | The key's id and the team's id |
+| `PUSH_APNS_TOPIC` | The app's bundle id, `build.servera.app` by default |
+| `PUSH_DB` | The SQLite file, `push.db` by default (`/data/push.db` in the image) |
+| `PUSH_ADDR` | Listen address, `:8080` by default |
+| `PUSH_TRUST_PROXY` | `true` behind a proxy that sets `X-Forwarded-For` |
+| `PUSH_DEV_OUTBOX` | Instead of a key: write each notification to this folder (development) |
+
+```sh
+docker build -t servera-push .
+docker run -v push-data:/data -v ./AuthKey.p8:/key.p8:ro \
+  -e PUSH_APNS_KEY=/key.p8 -e PUSH_APNS_KEY_ID=… -e PUSH_APNS_TEAM_ID=… -p 8080:8080 servera-push
+```
+
+Put it behind TLS: the app and installations only talk to an `https` relay.
+
+## Threat model
+
+- **The relay's database leaks**: it holds APNs tokens and grant hashes. A token alone does not
+  let anyone push (that needs the APNs key); a hash cannot be turned back into a grant.
+- **The APNs key leaks**: anyone could send the app notifications with any text, but not read or
+  forge sealed ones (the extension shows only what opens with the phone's key; anything else reads
+  "New notification"). Revoke the key in the developer account and deploy a new one.
+- **A grant leaks** (from an installation's database): its holder can send that one phone
+  placeholder notifications, within the limits, until the phone unpairs. The installation keeps
+  grants sealed with its secret key.
+- **Spam**: per-grant and per-address limits; Apple's own limits behind them.
+
+## Development
+
+```sh
+go test ./...
+PUSH_DEV_OUTBOX=outbox go run .
+```
+
+Each notification lands in `outbox/` as an `.apns` file; `xcrun simctl push booted build.servera.app <file>`
+delivers it to a simulator, through the app's notification service extension.
+
+## License
+
+Apache-2.0
