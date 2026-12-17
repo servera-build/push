@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"strings"
 )
 
 // errGone means Apple no longer delivers to the token: the app was removed or the token replaced.
@@ -48,10 +50,15 @@ type apnsClient struct {
 	jwtIssued time.Time
 }
 
-func loadAPNsKey(path string) (*ecdsa.PrivateKey, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+// loadAPNsKey reads the key from a file, or takes it as it is when the value is the PEM itself:
+// a platform that sets secrets as variables can hand the relay the key without a file.
+func loadAPNsKey(spec string) (*ecdsa.PrivateKey, error) {
+	raw := []byte(spec)
+	if !strings.HasPrefix(strings.TrimSpace(spec), "-----BEGIN") {
+		var err error
+		if raw, err = os.ReadFile(spec); err != nil {
+			return nil, err
+		}
 	}
 	block, _ := pem.Decode(raw)
 	if block == nil {

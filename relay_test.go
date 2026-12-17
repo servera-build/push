@@ -105,7 +105,7 @@ func TestGrantAndPush(t *testing.T) {
 	}
 	var p struct {
 		APS struct {
-			Alert struct{ Title, Body string }
+			Alert   struct{ Title, Body string }
 			Mutable int    `json:"mutable-content"`
 			Thread  string `json:"thread-id"`
 		} `json:"aps"`
@@ -222,11 +222,16 @@ func TestSweep(t *testing.T) {
 func TestAPNsRequest(t *testing.T) {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	path := filepath.Join(t.TempDir(), "AuthKey.p8")
-	_ = os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	_ = os.WriteFile(path, pemKey, 0o600)
 	loaded, err := loadAPNsKey(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	inline, err := loadAPNsKey(string(pemKey))
+	if err != nil || !inline.Equal(loaded) {
+		t.Fatalf("the key given as a variable: %v", err)
 	}
 
 	var got *http.Request

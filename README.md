@@ -39,7 +39,7 @@ the App Store.
 
 | Variable | |
 |---|---|
-| `PUSH_APNS_KEY` | Path of the app publisher's APNs key (`AuthKey_….p8`) |
+| `PUSH_APNS_KEY` | The app publisher's APNs key (`AuthKey_….p8`): its path, or the PEM itself |
 | `PUSH_APNS_KEY_ID`, `PUSH_APNS_TEAM_ID` | The key's id and the team's id |
 | `PUSH_APNS_TOPIC` | The app's bundle id, `build.servera.app` by default |
 | `PUSH_DB` | The SQLite file, `push.db` by default (`/data/push.db` in the image) |
@@ -53,7 +53,25 @@ docker run -v push-data:/data -v ./AuthKey.p8:/key.p8:ro \
   -e PUSH_APNS_KEY=/key.p8 -e PUSH_APNS_KEY_ID=… -e PUSH_APNS_TEAM_ID=… -p 8080:8080 servera-push
 ```
 
-Put it behind TLS: the app and installations only talk to an `https` relay.
+Put it behind TLS: the app and installations only talk to an `https` relay. `GET /healthz`
+answers `ok`.
+
+## The project's relay
+
+The App Store build of the app uses `https://relay.servera.build`. It runs as a Servera service
+built from this repository:
+
+- a volume at `/data`, so grants outlive a redeploy;
+- `PUSH_APNS_KEY` as a sealed variable holding the PEM, with `PUSH_APNS_KEY_ID` and
+  `PUSH_APNS_TEAM_ID`;
+- `PUSH_TRUST_PROXY=true`, as the installation's edge sets `X-Forwarded-For`;
+- the domain `relay.servera.build`, its DNS record not proxied by a CDN: the per-address limit
+  reads the last address in `X-Forwarded-For`, which behind a CDN would be the CDN's.
+
+One relay serves both Apple environments: each grant says whether its token is `sandbox` or
+`production`.
+
+A build of the app for another relay sets `SERVERA_PUSH_RELAY` in the app's `project.yml`.
 
 ## Threat model
 
