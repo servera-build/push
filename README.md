@@ -62,9 +62,10 @@ Put it behind TLS: the app and installations only talk to an `https` relay.
 - **The APNs key leaks**: anyone could send the app notifications with any text, but not read or
   forge sealed ones (the extension shows only what opens with the phone's key; anything else reads
   "New notification"). Revoke the key in the developer account and deploy a new one.
-- **A grant leaks** (from an installation's database): its holder can send that one phone
-  placeholder notifications, within the limits, until the phone unpairs. The installation keeps
-  grants sealed with its secret key.
+- **A grant leaks** (from an installation's database, with the phone's public key beside it):
+  its holder can send that one phone notifications as if from that installation, within the
+  limits, until the phone unpairs or the installation revokes it. The installation keeps grants
+  sealed with its secret key, as it keeps every other secret.
 - **Spam**: per-grant and per-address limits; Apple's own limits behind them.
 
 ## Development
