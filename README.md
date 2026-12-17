@@ -24,6 +24,13 @@ says why a relay exists at all.
 | `PUT /v1/grants` | grant | `{"apnsToken","environment"}` | `204` |
 | `DELETE /v1/grants` | grant | | `204` |
 | `POST /v1/push` | grant | `{"ciphertext","installation","thread","collapseId","urgent"}` | `202` |
+| `POST /v1/activity` | grant | `{"token","event","state","dismissAt","staleAt"}` | `202` |
+
+`/v1/activity` updates or ends a Live Activity the phone started (a deploy in progress): `token` is
+the activity's own push token, `event` is `update` or `end`, and `state` its content-state, up to
+1 KB. The system draws a Live Activity without the app, so its state cannot be sealed: the
+installation sends only a deploy's phase and times, never names. A `410` there means that activity
+is over; the grant stays.
 
 `410 Gone` means the grant is unknown or Apple no longer delivers to the phone: the installation
 forgets it. `environment` is `sandbox` for development builds and `production` for TestFlight and

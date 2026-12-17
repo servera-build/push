@@ -270,9 +270,64 @@ func TestAPNsRequest(t *testing.T) {
 	if !strings.Contains(string(head), `"kid":"KEY123"`) || !strings.Contains(string(claims), `"iss":"TEAM45"`) {
 		t.Fatalf("jwt %s %s", head, claims)
 	}
+	if err := c.send(context.Background(), message{Env: "sandbox", Token: token, Payload: []byte(`{}`), Activity: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Header.Get("apns-topic") != "build.servera.app.push-type.liveactivity" || got.Header.Get("apns-push-type") != "liveactivity" {
+		t.Fatalf("activity request %v", got.Header)
+	}
 	if err := c.send(context.Background(), message{Env: "sandbox", Token: "gone", Payload: []byte(`{}`)}); err != errGone {
 		t.Fatalf("410 gave %v", err)
 	}
 }
 
 func must[T any](v T, _ error) T { return v }
+
+// A Live Activity's update goes to the activity's own token as a liveactivity push; Apple
+// saying the activity is gone ends that activity, not the phone's grant.
+func TestActivity(t *testing.T) {
+	srv, f, st := newTestRelay(t)
+	_, out := call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "sandbox"})
+	g := out["grant"]
+	activityToken := strings.Repeat("EF", 40)
+	state := json.RawMessage(`{"phase":"building","since":1700000000}`)
+
+	for name, in := range map[string]activityInput{
+		"bad token": {Token: "not-hex", Event: "update", State: state},
+		"bad event": {Token: activityToken, Event: "start", State: state},
+		"no state":  {Token: activityToken, Event: "update"},
+		"big state": {Token: activityToken, Event: "update", State: json.RawMessage(`{"x":"` + strings.Repeat("a", 1100) + `"}`)},
+	} {
+		if code, _ := call(t, "POST", srv.URL+"/v1/activity", g, in); code != http.StatusBadRequest {
+			t.Fatalf("%s: %d", name, code)
+		}
+	}
+	in := activityInput{Token: activityToken, Event: "end", State: state, DismissAt: 1700000900}
+	if code, out := call(t, "POST", srv.URL+"/v1/activity", g, in); code != http.StatusAccepted {
+		t.Fatalf("activity: %d %v", code, out)
+	}
+	m := f.sent[0]
+	if !m.Activity || m.Token != strings.ToLower(activityToken) || m.Env != "sandbox" {
+		t.Fatalf("message %+v", m)
+	}
+	var p struct {
+		APS struct {
+			Event     string          `json:"event"`
+			State     json.RawMessage `json:"content-state"`
+			Dismissal int64           `json:"dismissal-date"`
+			Timestamp int64           `json:"timestamp"`
+		} `json:"aps"`
+	}
+	if err := json.Unmarshal(m.Payload, &p); err != nil || p.APS.Event != "end" || string(p.APS.State) != string(state) ||
+		p.APS.Dismissal != 1700000900 || p.APS.Timestamp == 0 {
+		t.Fatalf("payload %s", m.Payload)
+	}
+
+	f.err = errGone
+	if code, _ := call(t, "POST", srv.URL+"/v1/activity", g, in); code != http.StatusGone {
+		t.Fatalf("a gone activity: %d", code)
+	}
+	if _, err := st.get(context.Background(), g); err != nil {
+		t.Fatalf("a gone activity took the grant with it: %v", err)
+	}
+}

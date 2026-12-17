@@ -16,18 +16,22 @@ import (
 )
 
 const (
-	maxPayload     = 4096 // Apple's limit for an alert
-	burst          = 20   // pushes a grant may send at once
-	refillEvery    = 6 * time.Second
-	perDay         = 2000
-	grantsPerHour  = 30 // new grants one address may ask for
-	placeholderMsg = "New notification"
+	maxPayload = 4096 // Apple's limit for an alert
+	// A Live Activity's content-state; Apple allows the whole push 4 KB.
+	maxActivityState = 1024
+	burst            = 20 // pushes a grant may send at once
+	refillEvery      = 6 * time.Second
+	perDay           = 2000
+	grantsPerHour    = 30 // new grants one address may ask for
+	placeholderMsg   = "New notification"
 )
 
 var (
 	apnsTokenRE = regexp.MustCompile(`^[0-9a-fA-F]{64,200}$`)
 	collapseRE  = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 	idRE        = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+	// A Live Activity's push token, as the phone reads it: hex.
+	activityTokenRE = regexp.MustCompile(`^[0-9a-fA-F]{32,256}$`)
 )
 
 type relay struct {
@@ -73,6 +77,7 @@ func (rl *relay) routes() http.Handler {
 	mux.HandleFunc("PUT /v1/grants", rl.updateGrant)
 	mux.HandleFunc("DELETE /v1/grants", rl.deleteGrant)
 	mux.HandleFunc("POST /v1/push", rl.push)
+	mux.HandleFunc("POST /v1/activity", rl.activity)
 	return http.MaxBytesHandler(mux, 16<<10)
 }
 
@@ -223,6 +228,82 @@ func (rl *relay) push(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rl.log.Warn("push failed", "err", err)
 		fail(w, http.StatusBadGateway, "apple did not take the notification, try again later")
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+type activityInput struct {
+	Token     string          `json:"token"` // the Live Activity's own push token (hex)
+	Event     string          `json:"event"` // update or end
+	State     json.RawMessage `json:"state"` // the activity's content-state, as the app decodes it
+	DismissAt int64           `json:"dismissAt,omitempty"`
+	StaleAt   int64           `json:"staleAt,omitempty"`
+}
+
+// activity is called by an installation: it updates or ends a Live Activity the grant's phone
+// started (a deploy in progress). Unlike a notification, a Live Activity's state is not sealed:
+// the system draws it without the app. The installation sends only a deploy's phase and times.
+func (rl *relay) activity(w http.ResponseWriter, r *http.Request) {
+	g, ok := bearer(w, r)
+	if !ok {
+		return
+	}
+	var in activityInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		fail(w, http.StatusBadRequest, "the body must be JSON")
+		return
+	}
+	var state map[string]any
+	switch {
+	case !activityTokenRE.MatchString(in.Token):
+		fail(w, http.StatusBadRequest, "token must be the Live Activity's push token, in hex")
+		return
+	case in.Event != "update" && in.Event != "end":
+		fail(w, http.StatusBadRequest, `event must be "update" or "end"`)
+		return
+	case len(in.State) > maxActivityState || json.Unmarshal(in.State, &state) != nil || state == nil:
+		fail(w, http.StatusBadRequest, "state must be a JSON object of up to 1 KB")
+		return
+	}
+	gr, err := rl.store.get(r.Context(), g)
+	if err != nil {
+		rl.grantResult(w, err, 0)
+		return
+	}
+	rl.mu.Lock()
+	ok = take(rl.buckets, string(hashGrant(g)), burst, refillEvery)
+	rl.mu.Unlock()
+	if !ok {
+		fail(w, http.StatusTooManyRequests, "too many notifications for this phone, slow down")
+		return
+	}
+	if within, err := rl.store.count(r.Context(), g, perDay); err != nil {
+		rl.grantResult(w, err, 0)
+		return
+	} else if !within {
+		fail(w, http.StatusTooManyRequests, "this phone has had its notifications for today")
+		return
+	}
+	aps := map[string]any{"timestamp": time.Now().Unix(), "event": in.Event, "content-state": in.State}
+	if in.DismissAt > 0 {
+		aps["dismissal-date"] = in.DismissAt
+	}
+	if in.StaleAt > 0 {
+		aps["stale-date"] = in.StaleAt
+	}
+	payload, _ := json.Marshal(map[string]any{"aps": aps})
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	err = rl.sender.send(ctx, message{Env: gr.Env, Token: strings.ToLower(in.Token), Payload: payload, Urgent: true, Activity: true})
+	if errors.Is(err, errGone) {
+		// The activity ended or its token changed: the phone itself still receives.
+		fail(w, http.StatusGone, "this Live Activity is over")
+		return
+	}
+	if err != nil {
+		rl.log.Warn("activity push failed", "err", err)
+		fail(w, http.StatusBadGateway, "apple did not take the update, try again later")
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)

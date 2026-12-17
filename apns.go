@@ -32,6 +32,8 @@ type message struct {
 	Payload    []byte
 	CollapseID string
 	Urgent     bool
+	// Activity sends to a Live Activity's own push token, as a liveactivity push.
+	Activity bool
 }
 
 type sender interface {
@@ -125,9 +127,14 @@ func (c *apnsClient) send(ctx context.Context, m message) error {
 		return err
 	}
 	req.Header.Set("authorization", "bearer "+jwt)
-	req.Header.Set("apns-topic", c.topic)
-	req.Header.Set("apns-push-type", "alert")
-	req.Header.Set("apns-expiration", strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10))
+	topic, kind, keep := c.topic, "alert", 24*time.Hour
+	if m.Activity {
+		// A deploy's progress is stale within minutes.
+		topic, kind, keep = c.topic+".push-type.liveactivity", "liveactivity", 10*time.Minute
+	}
+	req.Header.Set("apns-topic", topic)
+	req.Header.Set("apns-push-type", kind)
+	req.Header.Set("apns-expiration", strconv.FormatInt(time.Now().Add(keep).Unix(), 10))
 	priority := "5"
 	if m.Urgent {
 		priority = "10"
