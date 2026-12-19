@@ -28,6 +28,7 @@ var errGone = errors.New("the phone's token is no longer valid")
 
 type message struct {
 	Env        string
+	App        string // ios or mac: picks the topic
 	Token      string
 	Payload    []byte
 	CollapseID string
@@ -42,10 +43,11 @@ type sender interface {
 
 // apnsClient sends to Apple over HTTP/2 with a token-based (.p8) key.
 type apnsClient struct {
-	keyID, teamID, topic string
-	key                  *ecdsa.PrivateKey
-	hosts                map[string]string // env → base URL
-	http                 *http.Client
+	keyID, teamID string
+	topics        map[string]string // app → its bundle id, the topic Apple delivers under
+	key           *ecdsa.PrivateKey
+	hosts         map[string]string // env → base URL
+	http          *http.Client
 
 	mu        sync.Mutex
 	jwt       string
@@ -77,9 +79,10 @@ func loadAPNsKey(spec string) (*ecdsa.PrivateKey, error) {
 	return ec, nil
 }
 
-func newAPNs(key *ecdsa.PrivateKey, keyID, teamID, topic string) *apnsClient {
+// newAPNs sends for both apps with the team's one key: an APNs key is not tied to an app.
+func newAPNs(key *ecdsa.PrivateKey, keyID, teamID string, topics map[string]string) *apnsClient {
 	return &apnsClient{
-		keyID: keyID, teamID: teamID, topic: topic, key: key,
+		keyID: keyID, teamID: teamID, topics: topics, key: key,
 		hosts: map[string]string{
 			"production": "https://api.push.apple.com",
 			"sandbox":    "https://api.sandbox.push.apple.com",
@@ -127,10 +130,18 @@ func (c *apnsClient) send(ctx context.Context, m message) error {
 		return err
 	}
 	req.Header.Set("authorization", "bearer "+jwt)
-	topic, kind, keep := c.topic, "alert", 24*time.Hour
+	app := m.App
+	if app == "" {
+		app = appIOS
+	}
+	appTopic, ok := c.topics[app]
+	if !ok {
+		return fmt.Errorf("no topic for the %s app", app)
+	}
+	topic, kind, keep := appTopic, "alert", 24*time.Hour
 	if m.Activity {
 		// A deploy's progress is stale within minutes.
-		topic, kind, keep = c.topic+".push-type.liveactivity", "liveactivity", 10*time.Minute
+		topic, kind, keep = appTopic+".push-type.liveactivity", "liveactivity", 10*time.Minute
 	}
 	req.Header.Set("apns-topic", topic)
 	req.Header.Set("apns-push-type", kind)

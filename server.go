@@ -84,6 +84,9 @@ func (rl *relay) routes() http.Handler {
 type grantInput struct {
 	APNsToken   string `json:"apnsToken"`
 	Environment string `json:"environment"`
+	// App is the app the token belongs to: "ios" (the default, for apps from before the Mac had
+	// notifications) or "mac". Apple delivers a token only under its own app's topic.
+	App string `json:"app,omitempty"`
 }
 
 func (in grantInput) valid() (grant, error) {
@@ -93,8 +96,21 @@ func (in grantInput) valid() (grant, error) {
 	if in.Environment != "sandbox" && in.Environment != "production" {
 		return grant{}, errors.New(`environment must be "sandbox" or "production"`)
 	}
-	return grant{Token: strings.ToLower(in.APNsToken), Env: in.Environment}, nil
+	app := in.App
+	if app == "" {
+		app = appIOS
+	}
+	if app != appIOS && app != appMac {
+		return grant{}, errors.New(`app must be "ios" or "mac"`)
+	}
+	return grant{Token: strings.ToLower(in.APNsToken), Env: in.Environment, App: app}, nil
 }
+
+// The apps a grant can belong to.
+const (
+	appIOS = "ios"
+	appMac = "mac"
+)
 
 // createGrant is called by the app: it gets a grant to hand to one installation.
 func (rl *relay) createGrant(w http.ResponseWriter, r *http.Request) {
@@ -219,7 +235,7 @@ func (rl *relay) push(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	err = rl.sender.send(ctx, message{Env: gr.Env, Token: gr.Token, Payload: payload, CollapseID: in.CollapseID, Urgent: in.Urgent})
+	err = rl.sender.send(ctx, message{Env: gr.Env, App: gr.App, Token: gr.Token, Payload: payload, CollapseID: in.CollapseID, Urgent: in.Urgent})
 	if errors.Is(err, errGone) {
 		_ = rl.store.delete(r.Context(), g)
 		fail(w, http.StatusGone, "the phone no longer receives notifications; forget this grant")
@@ -269,6 +285,11 @@ func (rl *relay) activity(w http.ResponseWriter, r *http.Request) {
 	gr, err := rl.store.get(r.Context(), g)
 	if err != nil {
 		rl.grantResult(w, err, 0)
+		return
+	}
+	if gr.App != appIOS {
+		// Live Activities are the iPhone's: a Mac has none to update.
+		fail(w, http.StatusBadRequest, "only the iPhone app has Live Activities")
 		return
 	}
 	rl.mu.Lock()

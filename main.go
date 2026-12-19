@@ -47,7 +47,10 @@ func run(log *slog.Logger) error {
 		if keyID == "" || teamID == "" {
 			return errors.New("set PUSH_APNS_KEY_ID and PUSH_APNS_TEAM_ID with PUSH_APNS_KEY")
 		}
-		s = newAPNs(key, keyID, teamID, env("PUSH_APNS_TOPIC", "build.servera.app"))
+		s = newAPNs(key, keyID, teamID, map[string]string{
+			appIOS: env("PUSH_APNS_TOPIC", "build.servera.app"),
+			appMac: env("PUSH_APNS_MAC_TOPIC", "build.servera.mac"),
+		})
 	case os.Getenv("PUSH_DEV_OUTBOX") != "":
 		dir := os.Getenv("PUSH_DEV_OUTBOX")
 		if err := os.MkdirAll(dir, 0o700); err != nil {

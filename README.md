@@ -1,6 +1,6 @@
 # Servera push relay
 
-The relay that carries notifications from Servera installations to the Servera iPhone app.
+The relay that carries notifications from Servera installations to the Servera iPhone and Mac apps.
 It holds the app's APNs key, so installations never need one, and it never sees what a
 notification says: each one is sealed on the installation to a key only the phone holds.
 
@@ -20,8 +20,8 @@ says why a relay exists at all.
 
 | Request | Bearer | Body | Answer |
 |---|---|---|---|
-| `POST /v1/grants` | none | `{"apnsToken","environment"}` | `201 {"grant"}` |
-| `PUT /v1/grants` | grant | `{"apnsToken","environment"}` | `204` |
+| `POST /v1/grants` | none | `{"apnsToken","environment","app"}` | `201 {"grant"}` |
+| `PUT /v1/grants` | grant | `{"apnsToken","environment","app"}` | `204` |
 | `DELETE /v1/grants` | grant | | `204` |
 | `POST /v1/push` | grant | `{"ciphertext","installation","thread","collapseId","urgent"}` | `202` |
 | `POST /v1/activity` | grant | `{"token","event","state","dismissAt","staleAt"}` | `202` |
@@ -31,6 +31,10 @@ the activity's own push token, `event` is `update` or `end`, and `state` its con
 1 KB. The system draws a Live Activity without the app, so its state cannot be sealed: the
 installation sends only a deploy's phase and times, never names. A `410` there means that activity
 is over; the grant stays.
+
+`app` is `ios` (the default) or `mac`: Apple delivers a token only under its own app's topic, so
+the relay sends a Mac's notifications under the Mac app's bundle id. Live Activities are the
+iPhone's: `/v1/activity` refuses a Mac's grant.
 
 `410 Gone` means the grant is unknown or Apple no longer delivers to the phone: the installation
 forgets it. `environment` is `sandbox` for development builds and `production` for TestFlight and
@@ -48,7 +52,8 @@ the App Store.
 |---|---|
 | `PUSH_APNS_KEY` | The app publisher's APNs key (`AuthKey_….p8`): its path, or the PEM itself |
 | `PUSH_APNS_KEY_ID`, `PUSH_APNS_TEAM_ID` | The key's id and the team's id |
-| `PUSH_APNS_TOPIC` | The app's bundle id, `build.servera.app` by default |
+| `PUSH_APNS_TOPIC` | The iPhone app's bundle id, `build.servera.app` by default |
+| `PUSH_APNS_MAC_TOPIC` | The Mac app's bundle id, `build.servera.mac` by default |
 | `PUSH_DB` | The SQLite file, `push.db` by default (`/data/push.db` in the image) |
 | `PUSH_ADDR` | Listen address, `:8080` by default |
 | `PUSH_TRUST_PROXY` | `true` behind a proxy that sets `X-Forwarded-For` |
@@ -75,8 +80,9 @@ built from this repository:
 - the domain `relay.servera.build`, its DNS record not proxied by a CDN: the per-address limit
   reads the last address in `X-Forwarded-For`, which behind a CDN would be the CDN's.
 
-One relay serves both Apple environments: each grant says whether its token is `sandbox` or
-`production`.
+One relay serves both Apple environments and both apps: each grant says whether its token is
+`sandbox` or `production`, and whether it is the iPhone's or the Mac's. One APNs key sends for
+both: Apple's keys are the team's, not an app's.
 
 A build of the app for another relay sets `SERVERA_PUSH_RELAY` in the app's `project.yml`.
 

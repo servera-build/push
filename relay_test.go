@@ -247,7 +247,7 @@ func TestAPNsRequest(t *testing.T) {
 	apple.StartTLS()
 	defer apple.Close()
 
-	c := newAPNs(loaded, "KEY123", "TEAM45", "build.servera.app")
+	c := newAPNs(loaded, "KEY123", "TEAM45", map[string]string{appIOS: "build.servera.app", appMac: "build.servera.mac"})
 	c.hosts["sandbox"] = apple.URL
 	c.http = apple.Client()
 	if err := c.send(context.Background(), message{Env: "sandbox", Token: token, Payload: []byte(`{"aps":{}}`), CollapseID: "c1", Urgent: true}); err != nil {
@@ -275,6 +275,13 @@ func TestAPNsRequest(t *testing.T) {
 	}
 	if got.Header.Get("apns-topic") != "build.servera.app.push-type.liveactivity" || got.Header.Get("apns-push-type") != "liveactivity" {
 		t.Fatalf("activity request %v", got.Header)
+	}
+	// A Mac's token goes under the Mac app's topic.
+	if err := c.send(context.Background(), message{Env: "sandbox", App: appMac, Token: token, Payload: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Header.Get("apns-topic") != "build.servera.mac" || got.Header.Get("apns-push-type") != "alert" {
+		t.Fatalf("mac request %v", got.Header)
 	}
 	if err := c.send(context.Background(), message{Env: "sandbox", Token: "gone", Payload: []byte(`{}`)}); err != errGone {
 		t.Fatalf("410 gave %v", err)
@@ -329,5 +336,73 @@ func TestActivity(t *testing.T) {
 	}
 	if _, err := st.get(context.Background(), g); err != nil {
 		t.Fatalf("a gone activity took the grant with it: %v", err)
+	}
+}
+
+// A grant says which app its token is for: a Mac's notifications go under the Mac app's topic,
+// a grant from an app that does not say is the iPhone's, and a Mac has no Live Activities.
+func TestMacGrant(t *testing.T) {
+	srv, f, st := newTestRelay(t)
+	if code, _ := call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "production", App: "watch"}); code != http.StatusBadRequest {
+		t.Fatalf("unknown app: %d", code)
+	}
+	_, out := call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "production", App: appMac})
+	mac := out["grant"]
+	_, out = call(t, "POST", srv.URL+"/v1/grants", "", grantInput{APNsToken: token, Environment: "production"})
+	phone := out["grant"]
+	if gr, _ := st.get(context.Background(), phone); gr.App != appIOS {
+		t.Fatalf("a grant without an app is %q", gr.App)
+	}
+
+	ct := base64.StdEncoding.EncodeToString([]byte("sealed"))
+	for _, g := range []string{mac, phone} {
+		if code, out := call(t, "POST", srv.URL+"/v1/push", g, pushInput{Ciphertext: ct, Installation: install}); code != http.StatusAccepted {
+			t.Fatalf("push: %d %v", code, out)
+		}
+	}
+	if len(f.sent) != 2 || f.sent[0].App != appMac || f.sent[1].App != appIOS {
+		t.Fatalf("sent %+v", f.sent)
+	}
+
+	// A new token keeps the grant the Mac's.
+	if code, _ := call(t, "PUT", srv.URL+"/v1/grants", mac, grantInput{APNsToken: strings.Repeat("cd", 32), Environment: "production", App: appMac}); code != http.StatusNoContent {
+		t.Fatalf("update: %d", code)
+	}
+	if gr, _ := st.get(context.Background(), mac); gr.App != appMac || gr.Token != strings.Repeat("cd", 32) {
+		t.Fatalf("update kept %+v", gr)
+	}
+
+	state := json.RawMessage(`{"phase":"building"}`)
+	if code, _ := call(t, "POST", srv.URL+"/v1/activity", mac, activityInput{Token: strings.Repeat("EF", 40), Event: "update", State: state}); code != http.StatusBadRequest {
+		t.Fatalf("a Mac's activity: %d", code)
+	}
+}
+
+// A database from before grants named their app opens, and its grants are the iPhone's.
+func TestMigratesOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "push.db")
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The table as the first relay made it.
+	if _, err := st.db.Exec(`DROP TABLE grants; CREATE TABLE grants (hash BLOB PRIMARY KEY, apns_token TEXT NOT NULL, env TEXT NOT NULL,
+		created_at INTEGER NOT NULL, used_at INTEGER NOT NULL, day INTEGER NOT NULL DEFAULT 0, day_count INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO grants (hash, apns_token, env, created_at, used_at) VALUES (?,?,?,0,0)`, hashGrant("old"), token, "production"); err != nil {
+		t.Fatal(err)
+	}
+	st.db.Close()
+	for range 2 { // opening it again finds the column already there
+		st, err = openStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gr, err := st.get(context.Background(), "old")
+		if err != nil || gr.App != appIOS || gr.Token != token {
+			t.Fatalf("old grant %+v %v", gr, err)
+		}
+		st.db.Close()
 	}
 }
